@@ -1,19 +1,24 @@
 //! Bóveda: a post-quantum savings vault for Stellar.
 //!
-//! The vault is a contract account owned by one ML-DSA-65 public key
+//! The vault is a contract account controlled by two ML-DSA-65 keys
 //! (FIPS 204), verified natively by the host since Protocol 30 (CAP-87).
+//! Only the SHA-256 of each public key is stored; the full key travels with
+//! each signature.
 //!
 //! Security model:
-//! - The owner key can only authorize two things: queueing an action and
-//!   cancelling a queued action. `__check_auth` rejects every other context,
-//!   so the key can never move funds directly (for example, by authorizing a
-//!   token `transfer` on behalf of the vault).
+//! - The owner key can only authorize `queue` and `cancel`. `__check_auth`
+//!   rejects every other context, so the key can never move funds directly
+//!   (for example, by authorizing a token `transfer` from the vault).
+//! - The recovery key, meant to stay offline, can only authorize `recover`:
+//!   replace the owner key and empty the queue, at once. It covers both a
+//!   lost and a stolen owner key. It cannot queue or move funds itself.
 //! - Every action (withdraw, rotate key, change guardian, change delay) waits
 //!   `delay` seconds in a queue before anyone can execute it.
 //! - An optional guardian (any Stellar address, such as the owner's everyday
-//!   wallet) can veto a queued action during the wait. The guardian can never
-//!   move funds: if the guardian is compromised, the worst case is a delay,
-//!   never a theft.
+//!   wallet) can veto a queued action during the wait, except a change of
+//!   guardian. Guardians usually sign with Ed25519, so they must be assumed
+//!   breakable: a hostile guardian can block withdrawals only until the owner
+//!   replaces it, and can never move funds.
 #![no_std]
 
 use soroban_sdk::{
@@ -38,7 +43,9 @@ pub const MAX_DELAY: u64 = 30 * 24 * 60 * 60;
 /// Upper bound on queued actions, to keep the instance entry small.
 pub const MAX_PENDING: u32 = 16;
 
+const SECONDS_PER_LEDGER: u64 = 5;
 const DAY_IN_LEDGERS: u32 = 17_280;
+const PENDING_TTL_MARGIN: u32 = 14 * DAY_IN_LEDGERS;
 const TTL_THRESHOLD: u32 = 30 * DAY_IN_LEDGERS;
 const TTL_EXTEND_TO: u32 = 120 * DAY_IN_LEDGERS;
 
@@ -53,6 +60,17 @@ pub enum Error {
     StillLocked = 5,
     NoGuardian = 6,
     UnauthorizedContext = 7,
+    UnknownKey = 8,
+    SameKey = 9,
+    NotVetoable = 10,
+}
+
+/// What an ML-DSA signer of the vault provides to `__check_auth`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultSignature {
+    pub public_key: BytesN<PUBLIC_KEY_LEN>,
+    pub signature: BytesN<SIGNATURE_LEN>,
 }
 
 /// Something the owner wants the vault to do, once the wait is over.
@@ -61,8 +79,8 @@ pub enum Error {
 pub enum Action {
     /// Send `amount` of `token` (a SEP-41 token contract) to `to`.
     Withdraw(Address, Address, i128),
-    /// Replace the owner's ML-DSA-65 public key.
-    RotateKey(BytesN<PUBLIC_KEY_LEN>),
+    /// Replace the owner key (SHA-256 of the new ML-DSA-65 public key).
+    RotateKey(BytesN<32>),
     /// Set or remove the guardian.
     SetGuardian(Option<Address>),
     /// Change the wait applied to actions queued after this one runs.
@@ -81,7 +99,10 @@ pub struct Pending {
 #[contracttype]
 #[derive(Clone)]
 enum DataKey {
+    /// SHA-256 of the owner's public key.
     Owner,
+    /// SHA-256 of the recovery public key.
+    Recovery,
     Guardian,
     Delay,
     NextId,
@@ -111,22 +132,32 @@ pub struct Cancelled {
     pub by_guardian: bool,
 }
 
+#[contractevent(topics = ["boveda", "recovered"])]
+pub struct Recovered {
+    pub new_owner: BytesN<32>,
+}
+
 #[contract]
 pub struct Vault;
 
 #[contractimpl]
 impl Vault {
-    /// Creates the vault for an ML-DSA-65 public key, with a wait of `delay`
-    /// seconds and an optional guardian.
+    /// Creates the vault. `owner` and `recovery` are the SHA-256 hashes of two
+    /// different ML-DSA-65 public keys; `delay` is the wait in seconds.
     pub fn __constructor(
         env: Env,
-        owner: BytesN<PUBLIC_KEY_LEN>,
+        owner: BytesN<32>,
+        recovery: BytesN<32>,
         delay: u64,
         guardian: Option<Address>,
     ) -> Result<(), Error> {
         check_delay(delay)?;
+        if owner == recovery {
+            return Err(Error::SameKey);
+        }
         let s = env.storage().instance();
         s.set(&DataKey::Owner, &owner);
+        s.set(&DataKey::Recovery, &recovery);
         s.set(&DataKey::Delay, &delay);
         s.set(&DataKey::NextId, &0u32);
         s.set(&DataKey::Queue, &Vec::<u32>::new(&env));
@@ -143,6 +174,7 @@ impl Vault {
         match &action {
             Action::Withdraw(_, _, amount) if *amount <= 0 => return Err(Error::InvalidAmount),
             Action::SetDelay(d) => check_delay(*d)?,
+            Action::RotateKey(new) => check_not_recovery(&env, new)?,
             _ => {}
         }
 
@@ -160,9 +192,12 @@ impl Vault {
             action: action.clone(),
             unlock_at,
         };
-        // A new persistent entry starts with the network's minimum TTL, which
-        // is longer than MAX_DELAY, so it outlives its wait without a bump.
-        env.storage().persistent().set(&DataKey::Pending(id), &pending);
+        // The network's minimum TTL (7 days on testnet) can be shorter than the
+        // wait, so keep the entry live for the wait plus a margin to execute.
+        let key = DataKey::Pending(id);
+        let ttl = (delay / SECONDS_PER_LEDGER) as u32 + PENDING_TTL_MARGIN;
+        env.storage().persistent().set(&key, &pending);
+        env.storage().persistent().extend_ttl(&key, ttl, ttl);
         queue.push_back(id);
         s.set(&DataKey::Queue, &queue);
         s.set(&DataKey::NextId, &(id + 1));
@@ -225,7 +260,9 @@ impl Vault {
         Ok(())
     }
 
-    /// Cancels a queued action. Requires the guardian's authorization.
+    /// Cancels a queued action. Requires the guardian's authorization. A
+    /// change of guardian cannot be vetoed: otherwise a compromised guardian
+    /// could keep its seat, and the funds frozen, forever.
     pub fn veto(env: Env, id: u32) -> Result<(), Error> {
         let guardian: Address = env
             .storage()
@@ -233,7 +270,9 @@ impl Vault {
             .get(&DataKey::Guardian)
             .ok_or(Error::NoGuardian)?;
         guardian.require_auth();
-        load_pending(&env, id)?;
+        if let Action::SetGuardian(_) = load_pending(&env, id)?.action {
+            return Err(Error::NotVetoable);
+        }
         remove_pending(&env, id);
         Cancelled {
             id,
@@ -243,8 +282,31 @@ impl Vault {
         Ok(())
     }
 
-    pub fn owner_key(env: Env) -> BytesN<PUBLIC_KEY_LEN> {
+    /// Replaces the owner key and drops every queued action, immediately.
+    /// Requires the recovery key's ML-DSA signature.
+    pub fn recover(env: Env, new_owner: BytesN<32>) -> Result<(), Error> {
+        env.current_contract_address().require_auth();
+        check_not_recovery(&env, &new_owner)?;
+        let s = env.storage().instance();
+        let queue: Vec<u32> = s.get(&DataKey::Queue).unwrap();
+        for id in queue.iter() {
+            env.storage().persistent().remove(&DataKey::Pending(id));
+        }
+        s.set(&DataKey::Queue, &Vec::<u32>::new(&env));
+        s.set(&DataKey::Owner, &new_owner);
+        bump_instance(&env);
+        Recovered { new_owner }.publish(&env);
+        Ok(())
+    }
+
+    /// SHA-256 of the owner's public key.
+    pub fn owner(env: Env) -> BytesN<32> {
         env.storage().instance().get(&DataKey::Owner).unwrap()
+    }
+
+    /// SHA-256 of the recovery public key.
+    pub fn recovery(env: Env) -> BytesN<32> {
+        env.storage().instance().get(&DataKey::Recovery).unwrap()
     }
 
     pub fn guardian(env: Env) -> Option<Address> {
@@ -270,7 +332,7 @@ impl Vault {
 
 #[contractimpl]
 impl CustomAccountInterface for Vault {
-    type Signature = BytesN<SIGNATURE_LEN>;
+    type Signature = VaultSignature;
     type Error = Error;
 
     #[allow(non_snake_case)]
@@ -280,29 +342,52 @@ impl CustomAccountInterface for Vault {
         signature: Self::Signature,
         auth_contexts: Vec<Context>,
     ) -> Result<(), Error> {
-        // The owner key may only call the vault's own `queue` and `cancel`.
-        // Anything else (a token transfer, another contract, a contract
-        // deployment) would skip the wait, so it is refused before the
-        // signature is even checked.
+        let s = env.storage().instance();
+        let signer = env
+            .crypto()
+            .sha256(&signature.public_key.clone().into())
+            .to_bytes();
+        let is_owner = signer == s.get::<_, BytesN<32>>(&DataKey::Owner).unwrap();
+        let is_recovery = signer == s.get::<_, BytesN<32>>(&DataKey::Recovery).unwrap();
+        if !is_owner && !is_recovery {
+            return Err(Error::UnknownKey);
+        }
+
+        // Each key may only call its own functions on this vault. Anything
+        // else (a token transfer, another contract, a deployment) would skip
+        // the wait, so it is refused before the signature is even checked.
         let me = env.current_contract_address();
         for ctx in auth_contexts.iter() {
-            match ctx {
-                Context::Contract(c)
-                    if c.contract == me
-                        && (c.fn_name == symbol_short!("queue")
-                            || c.fn_name == symbol_short!("cancel")) => {}
-                _ => return Err(Error::UnauthorizedContext),
+            let allowed = match ctx {
+                Context::Contract(c) if c.contract == me => {
+                    let f = c.fn_name;
+                    (is_owner && (f == symbol_short!("queue") || f == symbol_short!("cancel")))
+                        || (is_recovery && f == symbol_short!("recover"))
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err(Error::UnauthorizedContext);
             }
         }
 
-        let owner: BytesN<PUBLIC_KEY_LEN> =
-            env.storage().instance().get(&DataKey::Owner).unwrap();
-        let context = Bytes::from_slice(&env, CONTEXT);
         // Traps with Error(Crypto, InvalidInput) if the signature is invalid.
-        env.crypto()
-            .ml_dsa_65_verify(&owner, &signature_payload.into(), &signature, &context);
+        env.crypto().ml_dsa_65_verify(
+            &signature.public_key,
+            &signature_payload.into(),
+            &signature.signature,
+            &Bytes::from_slice(&env, CONTEXT),
+        );
         Ok(())
     }
+}
+
+fn check_not_recovery(env: &Env, owner: &BytesN<32>) -> Result<(), Error> {
+    let recovery: BytesN<32> = env.storage().instance().get(&DataKey::Recovery).unwrap();
+    if *owner == recovery {
+        return Err(Error::SameKey);
+    }
+    Ok(())
 }
 
 fn check_delay(delay: u64) -> Result<(), Error> {

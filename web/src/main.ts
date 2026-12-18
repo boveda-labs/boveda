@@ -34,7 +34,7 @@ const store = {
   },
   key(): B.PqKey | null {
     const s = sessionStorage.getItem("boveda.seed");
-    return s ? B.pqKeyFromSeed(B.fromHex(s)) : null;
+    return s ? B.pqKeyFromSeed(B.parseSeed(s)) : null;
   },
   setSeed(seed: Uint8Array | null) {
     if (seed) sessionStorage.setItem("boveda.seed", B.toHex(seed));
@@ -60,6 +60,14 @@ const store = {
 
 type View = "scan" | "vault" | "how";
 
+interface Draft {
+  owner: B.PqKey;
+  /** Only when creating a vault: recovering keeps the existing one. */
+  recovery: B.PqKey | null;
+  /** Word positions (0 based) the user must type back to prove the backup. */
+  check: { owner: number; recovery: number };
+}
+
 const ui = {
   view: (location.hash.slice(1) as View) || "scan",
   busy: null as string | null,
@@ -68,9 +76,10 @@ const ui = {
   payerXlm: null as string | null,
   vault: null as B.VaultState | null,
   scan: null as (B.Exposure & { contract?: boolean }) | null,
-  draftSeed: null as Uint8Array | null,
-  backupSaved: false,
+  /** Keys being created, not yet stored on the network. */
+  draft: null as Draft | null,
   importing: false,
+  recovering: false,
 };
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
@@ -99,7 +108,7 @@ function describe(a: B.Action): string {
       return `Retiro de <b>${B.formatXlm(a.amount)} ${asset}</b> a <code>${short(a.to)}</code>`;
     }
     case "RotateKey":
-      return `Cambio de clave postcuántica a <code>${B.fingerprint(a.publicKey)}</code>`;
+      return `Cambio de clave postcuántica a <code>${B.fingerprint(a.keyHash)}</code>`;
     case "SetGuardian":
       return a.guardian ? `Nuevo guardián <code>${short(a.guardian)}</code>` : "Quitar el guardián";
     case "SetDelay":
@@ -187,42 +196,51 @@ function vaultView(): string {
     </section>`;
   }
   const vault = store.vault();
-  if (!vault) return ui.importing ? importView() : createView();
-  return dashboard(vault, payer);
+  if (!vault) return ui.recovering ? recoverView(null) : ui.importing ? importView() : createView();
+  return ui.recovering ? recoverView(vault) : dashboard(vault, payer);
 }
 
 function payerLine(payer: Keypair): string {
   return `<p class="muted small">Cuenta de prueba para comisiones: <code>${short(payer.publicKey())}</code>${ui.payerXlm ? ` · ${esc(ui.payerXlm)} XLM` : ""}</p>`;
 }
 
+function keyCard(role: "owner" | "recovery", key: B.PqKey, title: string, text: string): string {
+  const words = B.seedToWords(key.seed).split(" ");
+  return `<div class="keycard">
+    <h3>${title}</h3>
+    <p>${text}</p>
+    <p class="muted small">Huella: <code class="fp">${B.fingerprint(key.keyHash)}</code></p>
+    <details class="secret"><summary>Mostrar las 24 palabras</summary><ol class="words">${words.map((w) => `<li>${w}</li>`).join("")}</ol></details>
+    <button type="button" data-action="backup" data-role="${role}">Descargar respaldo</button>
+    <label>Para confirmar, escribe la palabra ${ui.draft!.check[role] + 1} de este respaldo
+      <input name="check-${role}" autocomplete="off" autocapitalize="none" spellcheck="false" required />
+    </label>
+  </div>`;
+}
+
 function createView(): string {
   const payer = store.payer()!;
-  if (!ui.draftSeed) {
+  const draft = ui.draft;
+  if (!draft?.recovery) {
     return `<section class="card narrow">
       <h2>Crea tu bóveda</h2>
-      <p>Tu bóveda es una cuenta de contrato en Stellar que solo acepta órdenes firmadas con <b>ML-DSA-65</b>, el estándar postcuántico de NIST (FIPS 204). La clave se genera aquí, en tu navegador, y nunca sale de él.</p>
-      <ol class="steps"><li>Generar tu clave postcuántica</li><li>Guardar el respaldo</li><li>Elegir tiempo de espera y guardián</li></ol>
+      <p>Tu bóveda es una cuenta de contrato en Stellar que solo acepta órdenes firmadas con <b>ML-DSA-65</b>, el estándar postcuántico de NIST (FIPS 204). Las claves se generan aquí, en tu navegador, y nunca salen de él.</p>
+      <ol class="steps"><li>Generar tus dos claves: la diaria y la de recuperación</li><li>Guardar cada respaldo en un lugar distinto</li><li>Elegir tiempo de espera y guardián</li></ol>
       <div class="row">
-        <button class="primary" data-action="draft">Generar mi clave</button>
+        <button class="primary" data-action="draft">Generar mis claves</button>
         <button class="ghost" data-action="import">Ya tengo una bóveda</button>
       </div>
       ${payerLine(payer)}
     </section>`;
   }
-  const key = B.pqKeyFromSeed(ui.draftSeed);
-  return `<section class="card narrow">
-    <h2>1. Tu clave postcuántica</h2>
-    <p>Huella de la clave pública: <code class="fp">${B.fingerprint(key.publicKey)}</code> <span class="muted small">(${key.publicKey.length} bytes, frente a 32 de Ed25519)</span></p>
-    <p>La semilla secreta de 32 bytes recrea la clave completa. Si la pierdes, nadie puede recuperar tu bóveda. Si alguien la obtiene, puede pedir retiros (que tu guardián puede frenar).</p>
-    <details class="secret"><summary>Mostrar semilla secreta</summary><code>${B.toHex(ui.draftSeed).match(/.{8}/g)!.join(" ")}</code></details>
-    <div class="row">
-      <button data-action="backup">Descargar respaldo</button>
-      <label class="check"><input type="checkbox" data-action="saved" ${ui.backupSaved ? "checked" : ""}/> Guardé mi respaldo en un lugar seguro</label>
-    </div>
+  return `<form data-form="deploy" class="stack">
+  <section class="card narrow">
+    <h2>1. Tus claves postcuánticas</h2>
+    ${keyCard("owner", draft.owner, "Clave diaria", "Pide y cancela retiros. Si alguien la roba, solo puede pedir retiros que esperan en la cola.")}
+    ${keyCard("recovery", draft.recovery, "Clave de recuperación", "Guárdala fuera de línea y lejos de la otra. Reemplaza la clave diaria si la pierdes o te la roban, y vacía la cola. Si pierdes las dos, nadie puede recuperar la bóveda.")}
   </section>
-  <section class="card narrow ${ui.backupSaved ? "" : "disabled"}">
+  <section class="card narrow">
     <h2>2. Reglas de la bóveda</h2>
-    <form data-form="deploy">
       <label>Tiempo de espera para retiros y cambios
         <select name="delay">
           <option value="60">1 minuto (para probar)</option>
@@ -239,10 +257,20 @@ function createView(): string {
         <input name="guardianAddress" placeholder="G…" spellcheck="false" />
         <label class="check"><input type="radio" name="guardian" value="none" /> Sin guardián</label>
       </fieldset>
-      <button class="primary" ${ui.backupSaved ? "" : "disabled"}>Crear bóveda</button>
-      <p class="muted small">Crear la bóveda cuesta unos 2.3 XLM de testnet (renta del almacenamiento de la clave de 1952 bytes).</p>
-    </form>
-  </section>`;
+      <button class="primary">Crear bóveda</button>
+      <p class="muted small">Crear la bóveda cuesta cerca de 0.5 XLM de testnet.</p>
+  </section></form>`;
+}
+
+function recoverView(vault: string | null): string {
+  return `<form data-form="recover" class="stack"><section class="card narrow">
+    <h2>Recuperar la bóveda</h2>
+    <p>Úsalo si perdiste tu clave diaria o crees que alguien la tiene. La clave de recuperación pone una clave diaria nueva y borra todo lo que esté en espera, de inmediato.</p>
+    ${keyCard("owner", ui.draft!.owner, "Tu nueva clave diaria", "Guarda este respaldo antes de continuar. La clave anterior dejará de funcionar.")}
+    <label>Dirección de la bóveda<input name="vault" placeholder="C…" value="${vault ?? ""}" spellcheck="false" required /></label>
+    <label>Las 24 palabras de tu clave de recuperación<textarea name="recovery" rows="3" spellcheck="false" autocomplete="off" autocapitalize="none" required></textarea></label>
+    <div class="row"><button class="primary">Recuperar bóveda</button><button type="button" class="ghost" data-action="back">Volver</button></div>
+  </section></form>`;
 }
 
 function importView(): string {
@@ -250,8 +278,9 @@ function importView(): string {
     <h2>Abrir una bóveda existente</h2>
     <form data-form="import">
       <label>Dirección de la bóveda<input name="vault" placeholder="C…" spellcheck="false" required /></label>
-      <label>Semilla secreta (del respaldo)<input name="seed" placeholder="64 caracteres hex" spellcheck="false" autocomplete="off" required /></label>
-      <div class="row"><button class="primary">Abrir</button><button type="button" class="ghost" data-action="cancel-import">Volver</button></div>
+      <label>Las 24 palabras de tu clave diaria<textarea name="seed" rows="3" spellcheck="false" autocomplete="off" autocapitalize="none" required></textarea></label>
+      <div class="row"><button class="primary">Abrir</button><button type="button" class="ghost" data-action="back">Volver</button></div>
+      <p class="small"><button type="button" class="link" data-action="recover">Perdí mi clave diaria o me la robaron</button></p>
     </form>
   </section>`;
 }
@@ -259,7 +288,7 @@ function importView(): string {
 function dashboard(vault: string, payer: Keypair): string {
   const v = ui.vault;
   const key = store.key();
-  const keyOk = key && v && B.toHex(key.publicKey) === B.toHex(v.ownerKey);
+  const keyOk = key && v && B.sameBytes(key.keyHash, v.owner);
   const now = Math.floor(Date.now() / 1000);
   const isGuardian = v?.guardian === payer.publicKey();
   const activity = store.activity();
@@ -272,25 +301,25 @@ function dashboard(vault: string, payer: Keypair): string {
       <div class="addr"><code>${vault}</code> <button class="link" data-action="copy" data-value="${vault}">Copiar</button> <a class="link" href="${EXPLORER_URL}/contract/${vault}" target="_blank" rel="noopener">Explorador</a></div>
     </div>
     <dl class="facts">
-      <div><dt>Firma</dt><dd>ML-DSA-65 · <code>${v ? B.fingerprint(v.ownerKey) : "…"}</code></dd></div>
+      <div><dt>Firma</dt><dd>ML-DSA-65 · <code>${v ? B.fingerprint(v.owner) : "…"}</code></dd></div>
       <div><dt>Tiempo de espera</dt><dd>${v ? duration(v.delaySeconds) : "…"}</dd></div>
       <div><dt>Guardián</dt><dd>${v ? (v.guardian ? `<code>${short(v.guardian)}</code>${isGuardian ? " (tu cuenta de prueba)" : ""}` : "ninguno") : "…"}</dd></div>
       <div><dt>Clave en este navegador</dt><dd>${keyOk ? "cargada" : key ? "no corresponde" : "no cargada"}</dd></div>
     </dl>
-    <button class="ghost small" data-action="refresh">Actualizar</button>
+    <div class="row"><button class="ghost small" data-action="refresh">Actualizar</button><button class="ghost small" data-action="recover">Recuperar bóveda</button></div>
   </section>
 
   ${
     keyOk
       ? ""
-      : `<section class="card"><h3>Carga tu clave para firmar</h3><p>Para pedir retiros o cancelarlos necesitas la semilla de tu respaldo. Solo se guarda en esta pestaña.</p>
-         <form data-form="loadkey" class="row"><input name="seed" placeholder="Semilla secreta (hex)" spellcheck="false" autocomplete="off" required /><button>Cargar</button></form></section>`
+      : `<section class="card"><h3>Carga tu clave para firmar</h3><p>Para pedir retiros o cancelarlos necesitas las 24 palabras de tu clave diaria. Solo se guardan en esta pestaña.</p>
+         <form data-form="loadkey" class="row"><input name="seed" placeholder="24 palabras" spellcheck="false" autocomplete="off" required /><button>Cargar</button></form></section>`
   }
 
   <div class="grid">
     <section class="card">
       <h3>Depositar</h3>
-      <p class="muted small">Desde tu cuenta de prueba${ui.payerXlm ? ` (${esc(ui.payerXlm)} XLM)` : ""}. Cualquier wallet puede enviar XLM a la dirección <code>C…</code> de la bóveda.</p>
+      <p class="muted small">Desde tu cuenta de prueba${ui.payerXlm ? ` (${esc(ui.payerXlm)} XLM)` : ""}. También sirve cualquier wallet que pueda enviar a direcciones <code>C…</code>.</p>
       <form data-form="deposit" class="row">
         <input name="amount" inputmode="decimal" placeholder="Monto XLM" required />
         <button class="primary">Depositar</button>
@@ -318,13 +347,22 @@ function dashboard(vault: string, payer: Keypair): string {
                 <div class="actions">
                   <button class="primary small" data-action="execute" data-id="${p.id}" ${left > 0 ? "disabled" : ""} data-unlock-btn="${p.unlockAt}">Ejecutar</button>
                   <button class="small" data-action="cancel" data-id="${p.id}" ${keyOk ? "" : "disabled"}>Cancelar</button>
-                  ${isGuardian ? `<button class="small danger" data-action="veto" data-id="${p.id}">Vetar (guardián)</button>` : ""}
+                  ${isGuardian && p.action.kind !== "SetGuardian" ? `<button class="small danger" data-action="veto" data-id="${p.id}">Vetar (guardián)</button>` : ""}
                 </div>
               </li>`;
             })
             .join("")}</ul>`
         : `<p class="muted">No hay acciones en espera.</p>`
     }
+  </section>
+
+  <section class="card">
+    <h3>Cambiar guardián</h3>
+    <p class="muted small">Se firma con ML-DSA y pasa por la misma espera. El guardián actual no puede vetarlo. Deja el campo vacío para quitar al guardián.</p>
+    <form data-form="guardian" class="row">
+      <input name="guardian" placeholder="Nueva dirección G…" spellcheck="false" />
+      <button ${keyOk ? "" : "disabled"}>Firmar y pedir</button>
+    </form>
   </section>
 
   <section class="card">
@@ -339,7 +377,7 @@ function dashboard(vault: string, payer: Keypair): string {
             .join("")}</ul>`
         : `<p class="muted">Sin actividad todavía.</p>`
     }
-    <div class="row end"><button class="ghost small" data-action="backup-vault" ${keyOk ? "" : "disabled"}>Descargar respaldo</button><button class="ghost small danger" data-action="forget">Olvidar esta bóveda en este navegador</button></div>
+    <div class="row end"><button class="ghost small" data-action="backup-vault" ${keyOk ? "" : "disabled"}>Descargar respaldo de la clave diaria</button><button class="ghost small danger" data-action="forget">Olvidar esta bóveda en este navegador</button></div>
   </section>
   ${payerLine(payer)}`;
 }
@@ -351,14 +389,16 @@ function howView(): string {
   <div class="grid">
     <section class="card"><h3>Firma postcuántica</h3><p>La bóveda es una cuenta de contrato que verifica firmas <b>ML-DSA-65</b> (NIST FIPS 204) con la función nativa que Stellar agregó en el Protocolo 30. Tu clave se genera en el navegador con <code>@noble/post-quantum</code>.</p></section>
     <section class="card"><h3>Tiempo de espera</h3><p>Todo retiro o cambio de reglas queda en cola durante el tiempo que elegiste. Después cualquiera puede ejecutarlo. Tu clave no puede mover fondos de forma directa: el contrato rechaza cualquier autorización que no sea encolar o cancelar.</p></section>
-    <section class="card"><h3>Guardián</h3><p>Una dirección de confianza (por ejemplo, tu wallet de todos los días) puede vetar acciones en espera. Nunca puede mover dinero: si alguien roba la clave del guardián, lo peor que pasa es una demora, no un robo.</p></section>
+    <section class="card"><h3>Guardián</h3><p>Una dirección de confianza (por ejemplo, tu wallet de todos los días) puede vetar retiros en espera. Nunca puede mover dinero. Si alguien toma el control del guardián puede bloquear retiros, pero solo hasta que lo reemplaces: ese cambio no lo puede vetar.</p></section>
+    <section class="card"><h3>Clave de recuperación</h3><p>Una segunda clave ML-DSA que guardas fuera de línea. Si pierdes la clave diaria o te la roban, pone una nueva y vacía la cola al instante. No puede pedir retiros.</p></section>
     <section class="card"><h3>Por qué ahora</h3><p>Las direcciones <code>G…</code> muestran su clave pública desde el primer día. Lo que piensas guardar por años es lo que más tiempo queda expuesto. Bóveda protege ese ahorro hoy, sin esperar cambios en la red.</p></section>
   </div>
   <section class="card"><h3>Límites honestos</h3>
     <ul class="plain">
       <li>Es un prototipo en testnet y no tiene auditoría.</li>
       <li>La comisión de cada transacción la sigue firmando una cuenta Ed25519. Esa cuenta no puede tocar los fondos de la bóveda.</li>
-      <li>Si pierdes la semilla, nadie puede recuperar la bóveda.</li>
+      <li>Si pierdes la clave diaria y la de recuperación, nadie puede recuperar la bóveda.</li>
+      <li>Si alguien roba la clave de recuperación, puede dejarte sin clave diaria. Tú puedes revertirlo con la misma clave, pero hoy no se puede cambiar.</li>
       <li>El guardián protege mientras estés atento: revisa la cola durante el tiempo de espera.</li>
     </ul>
   </section>`;
@@ -368,19 +408,40 @@ function howView(): string {
 // Actions
 // ---------------------------------------------------------------------------
 
-async function run(label: string, fn: () => Promise<void>) {
+async function run(label: string, fn: () => Promise<void>): Promise<boolean> {
   ui.busy = label;
   ui.error = null;
   ui.notice = null;
   render();
+  let ok = true;
   try {
     await fn();
   } catch (e) {
     console.error(e);
     ui.error = (e as Error)?.message ?? String(e);
-  } finally {
-    ui.busy = null;
-    render();
+    ok = false;
+  }
+  ui.busy = null;
+  render();
+  if (ui.error || ui.notice) window.scrollTo({ top: 0 });
+  return ok;
+}
+
+function newDraft(withRecovery: boolean): Draft {
+  const word = () => crypto.getRandomValues(new Uint8Array(1))[0] % 24;
+  return {
+    owner: B.pqKeyFromSeed(B.newSeed()),
+    recovery: withRecovery ? B.pqKeyFromSeed(B.newSeed()) : null,
+    check: { owner: word(), recovery: word() },
+  };
+}
+
+/** Makes sure the user really has each backup before funds depend on it. */
+function checkBackup(data: FormData, role: "owner" | "recovery", key: B.PqKey) {
+  const expected = B.seedToWords(key.seed).split(" ")[ui.draft!.check[role]];
+  if (String(data.get(`check-${role}`)).trim().toLowerCase() !== expected) {
+    const name = role === "owner" ? "clave diaria" : "clave de recuperación";
+    throw new Error(`La palabra de confirmación de la ${name} no coincide con el respaldo.`);
   }
 }
 
@@ -390,6 +451,7 @@ async function refresh() {
   const acct = await B.scanAccount(payer.publicKey()).catch(() => null);
   ui.payerXlm = acct?.balances.find((b) => b.asset === "XLM")?.amount ?? null;
   const vault = store.vault();
+  ui.vault = null;
   ui.vault = vault ? await B.readVault(payer.publicKey(), vault) : null;
 }
 
@@ -400,24 +462,27 @@ function download(name: string, text: string) {
   URL.revokeObjectURL(url);
 }
 
-function backupText(key: B.PqKey, vault: string | null): string {
+function backupText(role: "owner" | "recovery", key: B.PqKey, vault: string | null): string {
+  const owner = role === "owner";
   return [
-    "BÓVEDA: RESPALDO DE CLAVE POSTCUÁNTICA (ML-DSA-65)",
+    `BÓVEDA: RESPALDO DE LA ${owner ? "CLAVE DIARIA" : "CLAVE DE RECUPERACIÓN"} (ML-DSA-65)`,
     "",
     "Red: Stellar testnet",
-    `Bóveda: ${vault ?? "(todavía no creada)"}`,
-    `Huella de la clave pública: ${B.fingerprint(key.publicKey)}`,
-    `Creado: ${new Date().toISOString()}`,
+    `Bóveda: ${vault ?? "(anota aquí la dirección C... cuando la crees)"}`,
+    `Huella: ${B.fingerprint(key.keyHash)}`,
+    `Fecha: ${new Date().toISOString()}`,
     "",
-    "Semilla secreta (32 bytes, hex):",
-    B.toHex(key.seed),
+    "Las 24 palabras, en orden:",
+    B.seedToWords(key.seed),
     "",
-    "Quien tenga esta semilla puede pedir retiros de tu bóveda.",
-    "Guárdala fuera de línea. Si la pierdes, nadie puede recuperar la bóveda.",
-  ].join("\n");
+    owner
+      ? "Quien tenga estas palabras puede pedir retiros de tu bóveda."
+      : "Quien tenga estas palabras puede reemplazar la clave diaria. Guárdalas fuera de línea.",
+    "Solo funcionan en Bóveda: otras wallets derivan claves distintas.",
+  ].join("\r\n");
 }
 
-const handlers: Record<string, (el: HTMLElement) => void | Promise<void>> = {
+const handlers: Record<string, (el: HTMLElement) => unknown> = {
   dismiss: () => {
     ui.error = null;
     ui.notice = null;
@@ -431,28 +496,31 @@ const handlers: Record<string, (el: HTMLElement) => void | Promise<void>> = {
       await refresh();
     }),
   draft: () => {
-    ui.draftSeed = B.newSeed();
-    ui.backupSaved = false;
+    ui.draft = newDraft(true);
     render();
   },
-  backup: () => {
-    if (!ui.draftSeed) return;
-    download("boveda-respaldo.txt", backupText(B.pqKeyFromSeed(ui.draftSeed), null));
+  backup: (el) => {
+    const role = el.dataset.role as "owner" | "recovery";
+    const key = ui.draft?.[role];
+    if (key) download(role === "owner" ? "boveda-clave-diaria.txt" : "boveda-clave-recuperacion.txt", backupText(role, key, ui.recovering ? store.vault() : null));
   },
   "backup-vault": () => {
     const key = store.key();
-    if (key) download("boveda-respaldo.txt", backupText(key, store.vault()));
-  },
-  saved: (el) => {
-    ui.backupSaved = (el as HTMLInputElement).checked;
-    render();
+    if (key) download("boveda-clave-diaria.txt", backupText("owner", key, store.vault()));
   },
   import: () => {
     ui.importing = true;
     render();
   },
-  "cancel-import": () => {
-    ui.importing = false;
+  recover: () => {
+    ui.draft = newDraft(false);
+    ui.recovering = true;
+    render();
+  },
+  back: () => {
+    ui.importing = ui.recovering && !store.vault();
+    ui.recovering = false;
+    ui.draft = null;
     render();
   },
   refresh: () => run("Leyendo la bóveda…", refresh),
@@ -486,7 +554,7 @@ const handlers: Record<string, (el: HTMLElement) => void | Promise<void>> = {
     if (!window.confirm("¿Olvidar esta bóveda en este navegador? Los fondos siguen en la red y puedes volver a abrirla con tu respaldo.")) return;
     store.clearVault();
     ui.vault = null;
-    ui.draftSeed = null;
+    ui.draft = null;
     render();
   },
 };
@@ -503,8 +571,10 @@ const forms: Record<string, (data: FormData) => Promise<void>> = {
   },
   deploy: async (data) => {
     const payer = store.payer()!;
-    const seed = ui.draftSeed!;
-    const key = B.pqKeyFromSeed(seed);
+    const owner = ui.draft!.owner;
+    const recovery = ui.draft!.recovery!;
+    checkBackup(data, "owner", owner);
+    checkBackup(data, "recovery", recovery);
     const mode = String(data.get("guardian"));
     let guardian: string | null = null;
     if (mode === "payer") guardian = payer.publicKey();
@@ -514,32 +584,53 @@ const forms: Record<string, (data: FormData) => Promise<void>> = {
     }
     const res = await B.deployVault({
       payer,
-      publicKey: key.publicKey,
+      owner,
+      recovery,
       delaySeconds: Number(data.get("delay")),
       guardian,
     });
     store.setVault(res.vault);
-    store.setSeed(seed);
+    store.setSeed(owner.seed);
     store.addActivity("Bóveda creada", res);
-    ui.draftSeed = null;
+    ui.draft = null;
     await refresh();
-    ui.notice = "Tu bóveda está lista. Descarga de nuevo el respaldo: ahora incluye la dirección de la bóveda.";
+    ui.notice = "Tu bóveda está lista. Anota su dirección C… junto a los dos respaldos: la necesitas para volver a abrirla.";
+  },
+  recover: async (data) => {
+    const vault = String(data.get("vault")).trim();
+    if (!StrKey.isValidContract(vault)) throw new Error("La dirección de la bóveda debe empezar con C.");
+    const owner = ui.draft!.owner;
+    checkBackup(data, "owner", owner);
+    const payer = store.payer()!;
+    const recovery = B.pqKeyFromSeed(B.parseSeed(String(data.get("recovery"))));
+    const current = await B.readVault(payer.publicKey(), vault);
+    if (!B.sameBytes(current.recovery, recovery.keyHash)) throw new Error("Esas palabras no son la clave de recuperación de esta bóveda.");
+    const res = await B.recoverVault(payer, vault, owner, recovery);
+    if (store.vault() !== vault) store.clearVault();
+    store.setVault(vault);
+    store.setSeed(owner.seed);
+    store.addActivity("Bóveda recuperada con una clave diaria nueva", res);
+    ui.draft = null;
+    ui.recovering = false;
+    ui.importing = false;
+    await refresh();
+    ui.notice = "Bóveda recuperada. La clave anterior ya no funciona y la cola quedó vacía.";
   },
   import: async (data) => {
     const vault = String(data.get("vault")).trim();
     if (!StrKey.isValidContract(vault)) throw new Error("La dirección de la bóveda debe empezar con C.");
-    const key = B.pqKeyFromSeed(B.fromHex(String(data.get("seed"))));
+    const key = B.pqKeyFromSeed(B.parseSeed(String(data.get("seed"))));
     const state = await B.readVault(store.payer()!.publicKey(), vault);
-    if (B.toHex(state.ownerKey) !== B.toHex(key.publicKey)) throw new Error("Esa semilla no corresponde a esta bóveda.");
+    if (!B.sameBytes(state.owner, key.keyHash)) throw new Error("Esas palabras no son la clave diaria de esta bóveda.");
     store.setVault(vault);
     store.setSeed(key.seed);
     ui.importing = false;
     await refresh();
   },
   loadkey: async (data) => {
-    const key = B.pqKeyFromSeed(B.fromHex(String(data.get("seed"))));
-    if (ui.vault && B.toHex(ui.vault.ownerKey) !== B.toHex(key.publicKey)) {
-      throw new Error("Esa semilla no corresponde a esta bóveda.");
+    const key = B.pqKeyFromSeed(B.parseSeed(String(data.get("seed"))));
+    if (ui.vault && !B.sameBytes(ui.vault.owner, key.keyHash)) {
+      throw new Error("Esas palabras no son la clave diaria de esta bóveda.");
     }
     store.setSeed(key.seed);
   },
@@ -548,6 +639,14 @@ const forms: Record<string, (data: FormData) => Promise<void>> = {
     const res = await B.depositXlm(store.payer()!, store.vault()!, amount);
     store.addActivity(`Depósito de ${B.formatXlm(amount)} XLM`, res);
     await refresh();
+  },
+  guardian: async (data) => {
+    const guardian = String(data.get("guardian")).trim() || null;
+    if (guardian && !StrKey.isValidEd25519PublicKey(guardian)) throw new Error("La dirección del guardián no es válida.");
+    const res = await B.queueAction(store.payer()!, store.vault()!, { kind: "SetGuardian", guardian }, store.key()!);
+    store.addActivity(`Cambio de guardián #${res.id} pedido (firma ML-DSA)`, res);
+    await refresh();
+    ui.notice = "Cambio de guardián firmado con ML-DSA y puesto en espera.";
   },
   withdraw: async (data) => {
     const to = String(data.get("to")).trim();
@@ -568,9 +667,11 @@ const forms: Record<string, (data: FormData) => Promise<void>> = {
 const busyLabel: Record<string, string> = {
   scan: "Analizando la cuenta…",
   deploy: "Creando tu bóveda en Stellar…",
-  import: "Verificando la bóveda y tu semilla…",
+  import: "Verificando la bóveda y tu clave…",
+  recover: "Recuperando la bóveda con ML-DSA…",
   loadkey: "Cargando la clave…",
   deposit: "Depositando…",
+  guardian: "Firmando el cambio con ML-DSA…",
   withdraw: "Firmando el retiro con ML-DSA…",
 };
 
@@ -583,14 +684,9 @@ app.addEventListener("click", (e) => {
     return;
   }
   const actionEl = target.closest<HTMLElement>("[data-action]");
-  if (actionEl && actionEl.tagName !== "INPUT") {
+  if (actionEl) {
     handlers[actionEl.dataset.action!]?.(actionEl);
   }
-});
-
-app.addEventListener("change", (e) => {
-  const el = e.target as HTMLElement;
-  if (el.dataset.action && el.tagName === "INPUT") handlers[el.dataset.action]?.(el);
 });
 
 app.addEventListener("submit", (e) => {
@@ -598,8 +694,19 @@ app.addEventListener("submit", (e) => {
   const form = e.target as HTMLFormElement;
   const name = form.dataset.form!;
   const data = new FormData(form);
-  run(busyLabel[name] ?? "Procesando…", () => forms[name](data));
+  void run(busyLabel[name] ?? "Procesando…", () => forms[name](data)).then((ok) => {
+    if (!ok) refill(name, data);
+  });
 });
+
+/** Rendering replaces the form, so put back what was typed after an error. */
+function refill(name: string, data: FormData) {
+  const form = app.querySelector<HTMLFormElement>(`[data-form="${name}"]`);
+  for (const [field, value] of data) {
+    const el = form?.elements.namedItem(field);
+    if (el && "value" in el) el.value = String(value);
+  }
+}
 
 function go(view: View) {
   ui.view = view;

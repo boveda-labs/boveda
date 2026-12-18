@@ -9,7 +9,7 @@ export const EXPLORER_URL = "https://stellar.expert/explorer/testnet";
 
 /** Hash of contracts/vault built with `stellar contract build`, uploaded to testnet. */
 export const VAULT_WASM_HASH =
-  "6a08a7518d0d6251d79b81ec2bff57bb67f62d054e755d7b2b1fc2fbf6c439ec";
+  "3709d3a82b18e4fb201787854b44211138ecddfe2972e68c68410f0c3f2949ca";
 
 /** Must match `CONTEXT` in contracts/vault/src/lib.rs. */
 export const SIGNING_CONTEXT = new TextEncoder().encode("boveda-vault/v1");

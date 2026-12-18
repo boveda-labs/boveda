@@ -6,6 +6,8 @@
  */
 import { Buffer } from "buffer";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import { entropyToMnemonic, mnemonicToEntropy } from "@scure/bip39";
+import { wordlist } from "@scure/bip39/wordlists/english.js";
 import {
   Address,
   Asset,
@@ -48,6 +50,8 @@ export interface PqKey {
   /** 1952-byte ML-DSA-65 public key. */
   publicKey: Uint8Array;
   secretKey: Uint8Array;
+  /** SHA-256 of the public key: what the vault stores. */
+  keyHash: Uint8Array;
 }
 
 export function newSeed(): Uint8Array {
@@ -57,21 +61,35 @@ export function newSeed(): Uint8Array {
 export function pqKeyFromSeed(seed: Uint8Array): PqKey {
   if (seed.length !== 32) throw new Error("La semilla debe tener 32 bytes.");
   const { publicKey, secretKey } = ml_dsa65.keygen(seed);
-  return { seed, publicKey, secretKey };
+  return { seed, publicKey, secretKey, keyHash: new Uint8Array(hash(Buffer.from(publicKey))) };
 }
 
 export const toHex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 
-export function fromHex(hex: string): Uint8Array {
-  const clean = hex.replace(/[^0-9a-fA-F]/g, "");
-  if (clean.length % 2 !== 0) throw new Error("Hex inválido.");
-  return new Uint8Array(Buffer.from(clean, "hex"));
+export const sameBytes = (a: Uint8Array, b: Uint8Array) => toHex(a) === toHex(b);
+
+/**
+ * The seed written as 24 BIP-39 words. The words encode the 32 seed bytes
+ * directly (plus a checksum that catches typos); this is not the BIP-39
+ * wallet derivation, so other wallets will not derive the same key.
+ */
+export const seedToWords = (seed: Uint8Array) => entropyToMnemonic(seed, wordlist);
+
+/** Reads a backup: 24 words, or the 64 hex characters of older backups. */
+export function parseSeed(text: string): Uint8Array {
+  const clean = text.trim().toLowerCase().replace(/\s+/g, " ");
+  if (/^[0-9a-f]{64}$/.test(clean)) return new Uint8Array(Buffer.from(clean, "hex"));
+  if (clean.split(" ").length !== 24) throw new Error("El respaldo debe tener 24 palabras.");
+  try {
+    return new Uint8Array(mnemonicToEntropy(clean, wordlist));
+  } catch {
+    throw new Error("Alguna palabra del respaldo está mal escrita o fuera de orden.");
+  }
 }
 
-/** Short, human-checkable fingerprint of a public key. */
-export function fingerprint(publicKey: Uint8Array): string {
-  return toHex(hash(Buffer.from(publicKey)).subarray(0, 6)).match(/.{4}/g)!.join("-");
-}
+/** Short, human-checkable form of a key hash. */
+export const fingerprint = (keyHash: Uint8Array) =>
+  toHex(keyHash.subarray(0, 6)).match(/.{4}/g)!.join("-");
 
 // ---------------------------------------------------------------------------
 // Vault actions (mirror of the contract's `Action` enum)
@@ -79,7 +97,7 @@ export function fingerprint(publicKey: Uint8Array): string {
 
 export type Action =
   | { kind: "Withdraw"; token: string; to: string; amount: bigint }
-  | { kind: "RotateKey"; publicKey: Uint8Array }
+  | { kind: "RotateKey"; keyHash: Uint8Array }
   | { kind: "SetGuardian"; guardian: string | null }
   | { kind: "SetDelay"; seconds: bigint };
 
@@ -101,7 +119,7 @@ function actionToScVal(a: Action): xdr.ScVal {
         nativeToScVal(a.amount, { type: "i128" }),
       ]);
     case "RotateKey":
-      return xdr.ScVal.scvVec([tag, xdr.ScVal.scvBytes(Buffer.from(a.publicKey))]);
+      return xdr.ScVal.scvVec([tag, xdr.ScVal.scvBytes(Buffer.from(a.keyHash))]);
     case "SetGuardian":
       return xdr.ScVal.scvVec([
         tag,
@@ -123,7 +141,7 @@ function actionFromNative(v: unknown[]): Action {
         amount: BigInt(rest[2] as bigint),
       };
     case "RotateKey":
-      return { kind, publicKey: new Uint8Array(rest[0] as Uint8Array) };
+      return { kind, keyHash: new Uint8Array(rest[0] as Uint8Array) };
     case "SetGuardian":
       return { kind, guardian: (rest[0] as string | undefined) ?? null };
     case "SetDelay":
@@ -227,9 +245,17 @@ export function signVaultAuth(
   return authorizeEntry(
     entry,
     async (_preimage, payload) => ({
-      signatureScVal: xdr.ScVal.scvBytes(
-        ml_dsa65.sign(payload, key.secretKey, { context: SIGNING_CONTEXT }),
-      ),
+      // Mirror of the contract's `VaultSignature` struct.
+      signatureScVal: xdr.ScVal.scvMap([
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("public_key"),
+          val: xdr.ScVal.scvBytes(key.publicKey),
+        }),
+        new xdr.ScMapEntry({
+          key: xdr.ScVal.scvSymbol("signature"),
+          val: xdr.ScVal.scvBytes(ml_dsa65.sign(payload, key.secretKey, { context: SIGNING_CONTEXT })),
+        }),
+      ]),
     }),
     validUntilLedger,
     NETWORK_PASSPHRASE,
@@ -246,7 +272,8 @@ function credentialAddress(entry: xdr.SorobanAuthorizationEntry): string | null 
 }
 
 /**
- * Calls a vault function that needs the owner's ML-DSA signature.
+ * Calls a vault function that needs an ML-DSA signature: the owner key for
+ * `queue` and `cancel`, the recovery key for `recover`.
  *
  * 1. Simulate in recording mode to learn which auth entry the vault needs.
  * 2. Sign that entry with ML-DSA.
@@ -254,10 +281,10 @@ function credentialAddress(entry: xdr.SorobanAuthorizationEntry): string | null 
  *    ML-DSA verification inside `__check_auth`.
  * 4. Submit with the second simulation's resources.
  */
-async function sendAsOwner(
+async function sendSigned(
   payer: Keypair,
   vault: string,
-  fn: "queue" | "cancel",
+  fn: "queue" | "cancel" | "recover",
   args: xdr.ScVal[],
   key: PqKey,
 ): Promise<TxResult> {
@@ -291,7 +318,10 @@ function explainSimError(error: string): string {
     "#4": "Esa acción no existe o ya se ejecutó.",
     "#5": "Todavía no termina el tiempo de espera.",
     "#6": "Esta bóveda no tiene guardián.",
-    "#7": "La clave de la bóveda no puede autorizar esa operación.",
+    "#7": "Esa clave no puede autorizar esta operación.",
+    "#8": "Esa clave no pertenece a esta bóveda.",
+    "#9": "La clave diaria y la de recuperación deben ser distintas.",
+    "#10": "El guardián no puede vetar su propio reemplazo.",
   };
   const match = error.match(/Error\(Contract, (#\d+)\)/);
   if (match && codes[match[1]]) return codes[match[1]];
@@ -325,7 +355,8 @@ export async function accountExists(address: string): Promise<boolean> {
 
 export async function deployVault(opts: {
   payer: Keypair;
-  publicKey: Uint8Array;
+  owner: PqKey;
+  recovery: PqKey;
   delaySeconds: number;
   guardian: string | null;
 }): Promise<{ vault: string } & TxResult> {
@@ -334,7 +365,8 @@ export async function deployVault(opts: {
     wasmHash: Buffer.from(VAULT_WASM_HASH, "hex"),
     salt: Buffer.from(crypto.getRandomValues(new Uint8Array(32))),
     constructorArgs: [
-      xdr.ScVal.scvBytes(Buffer.from(opts.publicKey)),
+      xdr.ScVal.scvBytes(opts.owner.keyHash),
+      xdr.ScVal.scvBytes(opts.recovery.keyHash),
       nativeToScVal(BigInt(opts.delaySeconds), { type: "u64" }),
       opts.guardian ? new Address(opts.guardian).toScVal() : xdr.ScVal.scvVoid(),
     ],
@@ -366,12 +398,22 @@ export async function queueAction(
   action: Action,
   key: PqKey,
 ): Promise<{ id: number } & TxResult> {
-  const res = await sendAsOwner(payer, vault, "queue", [actionToScVal(action)], key);
+  const res = await sendSigned(payer, vault, "queue", [actionToScVal(action)], key);
   return { ...res, id: Number(scValToNative(res.returnValue!)) };
 }
 
 export function cancelAction(payer: Keypair, vault: string, id: number, key: PqKey): Promise<TxResult> {
-  return sendAsOwner(payer, vault, "cancel", [nativeToScVal(id, { type: "u32" })], key);
+  return sendSigned(payer, vault, "cancel", [nativeToScVal(id, { type: "u32" })], key);
+}
+
+/** Replaces the owner key and empties the queue, signed by the recovery key. */
+export function recoverVault(
+  payer: Keypair,
+  vault: string,
+  newOwner: PqKey,
+  recovery: PqKey,
+): Promise<TxResult> {
+  return sendSigned(payer, vault, "recover", [xdr.ScVal.scvBytes(newOwner.keyHash)], recovery);
 }
 
 /** Runs a queued action after its wait. Needs no vault signature. */
@@ -413,7 +455,9 @@ async function read(source: string, contract: string, fn: string, args: xdr.ScVa
 
 export interface VaultState {
   vault: string;
-  ownerKey: Uint8Array;
+  /** SHA-256 of the owner and recovery public keys. */
+  owner: Uint8Array;
+  recovery: Uint8Array;
   delaySeconds: number;
   guardian: string | null;
   pending: Pending[];
@@ -422,8 +466,11 @@ export interface VaultState {
 
 /** `source` is any funded account, used only to simulate. */
 export async function readVault(source: string, vault: string): Promise<VaultState> {
-  const [ownerKey, delay, guardian, pending, balance] = await Promise.all([
-    read(source, vault, "owner_key"),
+  const [owner, recovery, delay, guardian, pending, balance] = await Promise.all([
+    read(source, vault, "owner").catch(() => {
+      throw new Error("No se pudo leer esa bóveda. Si la creaste con la primera versión de la app, ya no es compatible: crea una nueva.");
+    }),
+    read(source, vault, "recovery"),
     read(source, vault, "delay"),
     read(source, vault, "guardian"),
     read(source, vault, "pending"),
@@ -431,7 +478,8 @@ export async function readVault(source: string, vault: string): Promise<VaultSta
   ]);
   return {
     vault,
-    ownerKey: new Uint8Array(ownerKey as Uint8Array),
+    owner: new Uint8Array(owner as Uint8Array),
+    recovery: new Uint8Array(recovery as Uint8Array),
     delaySeconds: Number(delay),
     guardian: (guardian as string | undefined) ?? null,
     pending: (pending as { id: number; action: unknown[]; unlock_at: bigint }[]).map((p) => ({

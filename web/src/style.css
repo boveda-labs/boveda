@@ -193,6 +193,7 @@ footer {
 }
 
 input,
+textarea,
 select {
   background: #0c1426;
   color: var(--text);
@@ -204,6 +205,7 @@ select {
 }
 
 input:focus,
+textarea:focus,
 select:focus {
   outline: 2px solid #37d6b566;
   border-color: var(--accent);
@@ -538,4 +540,38 @@ ul.plain li::before {
   main {
     padding: 20px 14px;
   }
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.keycard {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+  margin-top: 16px;
+}
+
+.keycard button {
+  margin-bottom: 14px;
+}
+
+.words {
+  columns: 3;
+  margin: 12px 0 4px;
+  padding-left: 28px;
+  font-family: ui-monospace, "Cascadia Code", Menlo, Consolas, monospace;
+  font-size: 0.9rem;
+}
+
+@media (max-width: 480px) {
+  .words {
+    columns: 2;
+  }
+}
+
+.card form > input {
+  margin-bottom: 10px;
 }

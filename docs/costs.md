@@ -1,26 +1,27 @@
 # Costos
 
-Medidos con `npm run e2e` en testnet el 2026-12-17 (comisión total cobrada, incluida la renta).
+Medidos con `npm run e2e` en testnet el 2026-12-18, con una espera de 1 minuto. Es la comisión total cobrada, incluida la renta.
 
-| Operación | Comisión (XLM) | Qué pesa |
+| Operación | v2 (XLM) | v1 (XLM) |
 |---|---|---|
-| Crear bóveda | 2.2828 | Renta de la instancia: ~2.2 KB, casi todo la clave pública ML-DSA-65 (1952 bytes) |
-| Depositar 100 XLM | 0.0567 | Crea la entrada de saldo de la bóveda en el contrato de XLM |
-| Pedir retiro (firma ML-DSA) | 0.0276 | Firma de 3309 bytes en la transacción, verificación ML-DSA y una entrada persistente nueva |
-| Cambiar tiempo de espera (en cola) | 0.0222 | Igual que un retiro, con una acción más pequeña |
-| Cancelar (firma ML-DSA) | 0.0017 | Firma y verificación, borra la entrada |
-| Ejecutar retiro | 0.0010 | Transferencia del token, sin firma ML-DSA |
-| Veto del guardián | 0.0006 | Autorización del propio emisor, sin firma ML-DSA |
+| Crear bóveda | 0.4595 | 2.2828 |
+| Depositar 100 XLM (primer depósito) | 0.0602 | 0.0567 |
+| Pedir retiro (ML-DSA) | 0.0485 | 0.0276 |
+| Cancelar (ML-DSA) | 0.0021 | 0.0017 |
+| Recuperar (ML-DSA) | 0.0021 | no existía |
+| Ejecutar retiro | 0.0010 | 0.0010 |
+| Veto del guardián | 0.0005 | 0.0006 |
 
-## Comparación rápida
+## Qué cambió en la v2
 
-- Firma Ed25519: 64 bytes. Firma ML-DSA-65: 3309 bytes (unas 52 veces más).
-- Clave pública Ed25519: 32 bytes. ML-DSA-65: 1952 bytes (61 veces más).
-- Aun así, una operación firmada con ML-DSA cuesta centésimas de XLM. El costo fijo es crear la bóveda.
+- **Hash en lugar de clave.** Una clave pública ML-DSA-65 mide 1952 bytes y la renta se paga por tamaño. La bóveda guarda dos hashes de 32 bytes y recibe la clave completa con cada firma. Crear cuesta unas 5 veces menos, y cada operación firmada transporta 1952 bytes más.
+- **TTL de la cola.** El TTL mínimo de testnet es de 120 960 ledgers (unos 7 días), menor que la espera máxima de 30 días. Cada acción extiende su entrada para cubrir la espera más 14 días. Por eso pedir un retiro cuesta más, y con esperas más largas la renta sube.
 
-## Para reducir
+## Tamaños
 
-- Usar ML-DSA-44 (clave de 1312 bytes, firma de 2420) baja la renta de creación en un tercio, con categoría de seguridad NIST 2 en lugar de 3.
-- Guardar solo el hash de la clave pública y enviarla completa con cada firma. Baja la renta de creación pero sube el costo de cada operación.
+| | Ed25519 | ML-DSA-65 |
+|---|---|---|
+| Clave pública | 32 bytes | 1952 bytes |
+| Firma | 64 bytes | 3309 bytes |
 
-Para ver la simulación de creación sin enviar nada: `npx tsx scripts/costs.ts` desde `web/`.
+Para simular la creación sin crear nada: `npx tsx scripts/costs.ts` desde `web/`.

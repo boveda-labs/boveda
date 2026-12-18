@@ -1,7 +1,8 @@
 /**
  * End-to-end run against Stellar testnet:
  * deploy a vault, deposit, queue a withdrawal signed with ML-DSA-65,
- * check that a wrong key is refused, veto and cancel, wait, execute.
+ * check that a wrong key is refused, veto and cancel, wait, execute, and
+ * recover the vault from a stolen owner key.
  *
  *   npm run e2e
  */
@@ -18,6 +19,8 @@ import {
   pqKeyFromSeed,
   queueAction,
   readVault,
+  recoverVault,
+  sameBytes,
   vetoAction,
   XLM_CONTRACT,
   type TxResult,
@@ -42,11 +45,14 @@ async function main() {
   log(`fee payer funded ${payer.publicKey()}`);
 
   const owner = pqKeyFromSeed(newSeed());
-  log(`ML-DSA-65 key ${fingerprint(owner.publicKey)} (${owner.publicKey.length} bytes)`);
+  log(`ML-DSA-65 key ${fingerprint(owner.keyHash)} (${owner.publicKey.length} bytes)`);
+
+  const recovery = pqKeyFromSeed(newSeed());
 
   const deployed = await deployVault({
     payer,
-    publicKey: owner.publicKey,
+    owner,
+    recovery,
     delaySeconds: DELAY,
     guardian: payer.publicKey(),
   });
@@ -106,6 +112,30 @@ async function main() {
   if (state.xlmStroops !== 75n * 10_000_000n) throw new Error(`unexpected vault balance ${state.xlmStroops}`);
   if (state.pending.length !== 0) throw new Error("queue should be empty");
   log(`vault balance ${formatXlm(state.xlmStroops)} XLM, queue empty, delay ${state.delaySeconds}s`);
+
+  // The owner key is stolen: the thief queues a withdrawal, recovery evicts it.
+  const theft = await queueAction(
+    payer,
+    vault,
+    { kind: "Withdraw", token: XLM_CONTRACT, to: thief, amount: 75n * 10_000_000n },
+    owner,
+  );
+  const newOwner = pqKeyFromSeed(newSeed());
+  log("recover with the cold key (ML-DSA)", await recoverVault(payer, vault, newOwner, recovery));
+  state = await readVault(payer.publicKey(), vault);
+  if (state.pending.length !== 0 || !sameBytes(state.owner, newOwner.keyHash)) throw new Error("recovery failed");
+  for (const [label, attempt] of [
+    ["stolen key", () => queueAction(payer, vault, { kind: "SetDelay", seconds: 60n }, owner)],
+    ["recovery key as owner", () => queueAction(payer, vault, { kind: "SetDelay", seconds: 60n }, recovery)],
+    ["wiped theft", () => executeAction(payer, vault, theft.id)],
+  ] as const) {
+    let accepted = true;
+    await attempt().catch((e) => {
+      accepted = false;
+      log(`${label} refused: ${(e as Error).message}`);
+    });
+    if (accepted) throw new Error(`${label} was accepted`);
+  }
 
   console.log("\nfees (XLM):");
   for (const [k, v] of Object.entries(fees)) console.log(`  ${formatXlm(v).padStart(10)}  ${k}`);

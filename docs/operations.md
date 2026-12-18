@@ -4,7 +4,7 @@
 
 | Campo | Valor |
 |---|---|
-| Hash del Wasm | `6a08a7518d0d6251d79b81ec2bff57bb67f62d054e755d7b2b1fc2fbf6c439ec` |
+| Hash del Wasm | `3709d3a82b18e4fb201787854b44211138ecddfe2972e68c68410f0c3f2949ca` |
 | Subido con | identidad local `boveda-deployer` de Stellar CLI |
 | Configurado en | `web/src/lib/config.ts` (`VAULT_WASM_HASH`) |
 
@@ -30,7 +30,7 @@ El operador mantiene vivo el código:
 
 ```sh
 stellar contract extend \
-  --wasm-hash 6a08a7518d0d6251d79b81ec2bff57bb67f62d054e755d7b2b1fc2fbf6c439ec \
+  --wasm-hash 3709d3a82b18e4fb201787854b44211138ecddfe2972e68c68410f0c3f2949ca \
   --ledgers-to-extend 2073600 --durability persistent \
   --source-account boveda-deployer --network testnet
 ```

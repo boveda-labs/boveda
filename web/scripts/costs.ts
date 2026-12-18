@@ -6,13 +6,12 @@
  */
 import { Address, BASE_FEE, Keypair, Operation, TransactionBuilder, nativeToScVal, rpc, xdr } from "@stellar/stellar-sdk";
 import { Buffer } from "buffer";
-import { fundWithFriendbot, newSeed, pqKeyFromSeed, server } from "../src/lib/boveda";
+import { fundWithFriendbot, newSeed, server } from "../src/lib/boveda";
 import { NETWORK_PASSPHRASE, VAULT_WASM_HASH } from "../src/lib/config";
 
 async function main() {
   const payer = Keypair.random();
   await fundWithFriendbot(payer.publicKey());
-  const key = pqKeyFromSeed(newSeed());
   const account = await server.getAccount(payer.publicKey());
   const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK_PASSPHRASE })
     .addOperation(
@@ -21,7 +20,8 @@ async function main() {
         wasmHash: Buffer.from(VAULT_WASM_HASH, "hex"),
         salt: Buffer.from(newSeed()),
         constructorArgs: [
-          xdr.ScVal.scvBytes(key.publicKey),
+          xdr.ScVal.scvBytes(newSeed()),
+          xdr.ScVal.scvBytes(newSeed()),
           nativeToScVal(60n, { type: "u64" }),
           xdr.ScVal.scvVoid(),
         ],

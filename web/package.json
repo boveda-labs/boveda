@@ -13,6 +13,7 @@
   "dependencies": {
     "@noble/hashes": "^2.5.0",
     "@noble/post-quantum": "^0.8.0",
+    "@scure/bip39": "^2.5.0",
     "@stellar/stellar-sdk": "^17.5.0",
     "buffer": "^6.0.3"
   },

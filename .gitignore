@@ -1,0 +1,9 @@
+target/
+node_modules/
+dist/
+.env
+.env.*
+*.log
+.DS_Store
+.stellar/
+test_snapshots/
